@@ -2181,7 +2181,8 @@ function openHarvest(batchId, slotCode){
   // otherwise pull in a previous occupant's flush count too.
   const activePlacement = harvestSlot ? placementAt(harvestSlot) : null;
   const relevant = harvestSlot
-    ? harvests.filter(h=>h.batch_id===batchId && h.slot_code===harvestSlot && (!activePlacement || h.harvest_date>=activePlacement.placed_date))
+    ? (activePlacement && activePlacement.batch_id===batchId ? placementHarvests(activePlacement)
+        : harvests.filter(h=>h.batch_id===batchId && h.slot_code===harvestSlot))
     : harvests.filter(h=>h.batch_id===batchId && !h.slot_code);
   const flushes=relevant.map(h=>h.flush||0);
   $("hv_flush").value=(flushes.length?Math.max(...flushes):0)+1;
@@ -2281,13 +2282,19 @@ async function saveHarvest(){
   btn.disabled=true; btn.textContent="Saving…";
   const ok = editingHarvestId
     ? await write(db.from("mn_harvests").update(payload).eq("id",editingHarvestId),"Couldn't update harvest")
-    : await write(db.from("mn_harvests").insert({...payload, batch_id:modalBatchId, slot_code:harvestSlot}),"Couldn't save harvest");
+    : await write(db.from("mn_harvests").insert({...payload, batch_id:modalBatchId, slot_code:harvestSlot, placement_id:harvestPlacementId(harvestSlot,modalBatchId)}),"Couldn't save harvest");
   if(ok){ closeModal("harvestModal");
     if($("view-room").classList.contains("active")) renderRoom(); else renderBatch();
     harvestSlot=null; editingHarvestId=null;
   }
   harvestSaving=false;
   btn.disabled=false; btn.textContent=prevLabel;
+}
+
+// The block a new harvest on this slot came off (null for batch-level harvests).
+function harvestPlacementId(code, batchId){
+  const p = code ? placementAt(code) : null;
+  return p && p.batch_id===batchId ? p.id : null;
 }
 
 /* ================= QR ================= */
@@ -2314,12 +2321,21 @@ const slotCode = (bay,letter,n)=> `B${bay.bay_no}-${letter}-${n}`;
 // occupant's harvest weight. Bounding below by placed_date (not just
 // above by removed_date) scopes the match to this placement's own tenure
 // in that slot.
-const placedYield = p => harvests.filter(h=>h.slot_code===p.slot_code && h.batch_id===p.batch_id && h.harvest_date>=p.placed_date && (!p.removed_date || h.harvest_date<=p.removed_date)).reduce((s,h)=>s+Number(h.weight_g),0);
+// 2026-11-30: harvests now carry placement_id (the block they came off), and a
+// linked harvest belongs to that placement only. The date window above is
+// kept just for old unlinked rows. Why: a block moved with Rearrange keeps its
+// original placed_date, so on its new slot the window reached back to before
+// it arrived and claimed the previous occupant's harvests (bay 6, 30 Nov:
+// fresh #57 blocks dragged onto slots a spent #57 block had just left showed
+// that block's 1.2kg flushes as their own).
+const harvestOf = (h,p) => h.placement_id ? h.placement_id===p.id
+  : (h.slot_code===p.slot_code && h.batch_id===p.batch_id && h.harvest_date>=p.placed_date && (!p.removed_date || h.harvest_date<=p.removed_date));
+const placedYield = p => placementHarvests(p).reduce((s,h)=>s+Number(h.weight_g),0);
 // Same date-window scoping as placedYield above, but returns the actual
 // harvest rows rather than just a weight total - lets dueForSecondFlush
 // tell "harvested once, might be due for a second flush" apart from
 // "harvested twice already, nothing more to check here".
-const placementHarvests = p => harvests.filter(h=>h.slot_code===p.slot_code && h.batch_id===p.batch_id && h.harvest_date>=p.placed_date && (!p.removed_date || h.harvest_date<=p.removed_date));
+function placementHarvests(p){ return harvests.filter(h=>harvestOf(h,p)); }
 
 const SECOND_FLUSH_MIN_SAMPLES = 3; // same "don't trust it 'til there's a
 // real sample size" bar MAVIS's own batch_tracker.py uses for the
@@ -2339,7 +2355,7 @@ function computeSecondFlushGaps(){
   const speciesByBatch={}; for(const b of batches) speciesByBatch[b.id]=b.species;
   const byKey={};
   for(const h of harvests){
-    const key=h.batch_id+"|"+h.slot_code;
+    const key=h.placement_id || (h.batch_id+"|"+h.slot_code);
     (byKey[key]=byKey[key]||[]).push(h.harvest_date);
   }
   const samples={};
@@ -2584,7 +2600,7 @@ function openSlotDetail(bayId,letter,n){
   // See placedYield's comment above - must also bound below by placed_date,
   // not just above by removed_date, or a reused slot's previous occupant's
   // harvests bleed into this placement (same bug, same fix).
-  const hs=harvests.filter(h=>h.slot_code===code && h.batch_id===p.batch_id && h.harvest_date>=p.placed_date && (!p.removed_date||h.harvest_date<=p.removed_date))
+  const hs=placementHarvests(p)
     .sort((a,x)=> a.harvest_date===x.harvest_date ? (a.created_at<x.created_at?1:-1) : (a.harvest_date<x.harvest_date?1:-1));
   const totalY=hs.reduce((s,h)=>s+Number(h.weight_g),0);
   const days=daysBetween(p.placed_date,todayISO());
@@ -2943,10 +2959,13 @@ async function keepThisDuplicate(keepId, code){
   await write(db.from("mn_placements").update({removed_date:todayISO(), removed_note:"Duplicate placement cleanup"}).in("id",others),"Couldn't clear the duplicate(s)");
   renderRoom();
 }
-async function movePlacementHarvests(placement, oldCode, newCode){
-  if(oldCode===newCode) return;
-  const {error}=await db.from("mn_harvests").update({slot_code:newCode})
-    .eq("batch_id",placement.batch_id).eq("slot_code",oldCode).gte("harvest_date",placement.placed_date);
+// ids = that block's harvests, listed BEFORE anything moves: re-querying by
+// batch + slot + date after the first half of a swap used to sweep the other
+// block's harvests back too when both blocks were the same batch, piling
+// both histories onto one slot. Also links them (placement_id) on the way.
+async function movePlacementHarvests(placement, ids, newCode){
+  if(!ids.length) return;
+  const {error}=await db.from("mn_harvests").update({slot_code:newCode, placement_id:placement.id}).in("id",ids);
   if(error) throw error;
 }
 async function rearrangeDrop(e,targetCode){
@@ -2963,6 +2982,8 @@ async function rearrangeDrop(e,targetCode){
   const targetBay=bays.find(bb=>bb.bay_no===tgt.bayNo);
   const fromBay=bays.find(bb=>bb.bay_no===src.bayNo);
   if(!targetBay||!fromBay) return;
+  const fromHs=placementHarvests(fromP).map(h=>h.id);
+  const toHs=toP ? placementHarvests(toP).map(h=>h.id) : [];
   rearrangeBusy=true;
   setSync("","Saving…");
   try{
@@ -2991,14 +3012,14 @@ async function rearrangeDrop(e,targetCode){
       }
       // Re-key each block's harvest rows so its yield history follows it to
       // its new slot code rather than staying pinned to the old location.
-      await movePlacementHarvests(fromP, fromCode, targetCode);
-      await movePlacementHarvests(toP, targetCode, fromCode);
+      await movePlacementHarvests(fromP, fromHs, targetCode);
+      await movePlacementHarvests(toP, toHs, fromCode);
     } else {
       const {error}=await db.from("mn_placements").update({
         bay_id:targetBay.id, slot_code:targetCode, row_letter:tgt.letter, slot_num:tgt.slotNum
       }).eq("id",fromP.id);
       if(error) throw error;
-      await movePlacementHarvests(fromP, fromCode, targetCode);
+      await movePlacementHarvests(fromP, fromHs, targetCode);
     }
     await loadAll();
     setSync("ok","Synced");
