@@ -935,7 +935,7 @@ td.neg{color:var(--danger);font-weight:700} td.pos{color:var(--st-complete);font
 const SUPABASE_URL = "https://jckfsvjodrrauwvpecks.supabase.co";
 const SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Impja2ZzdmpvZHJyYXV3dnBlY2tzIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODA5ODk4NTgsImV4cCI6MjA5NjU2NTg1OH0.ECtXTPKstyRW3Q_au5oucobZ1Axw44SDZXz368wNi4g";
 const db = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
-const APP_VERSION = "v3.20 \u00b7 Removing blocks now rolls back cleanly if the outcome movement fails to save, same fix as placing blocks got earlier today \u00b7 3 Aug 2026";
+const APP_VERSION = "v3.21 \u00b7 Saves retry through brief connection drops instead of failing with \"Failed to fetch\" \u00b7 7 Dec 2026";
 
 /* ================= APPEARANCE (per-user) + BRANDING (shared) ================= */
 const ACCENTS=[
@@ -1477,10 +1477,41 @@ async function loadAll(){
   renderAll();
 }
 
+// 2026-12-07: removing D2 from Bay 3 came back with "Failed to fetch" -
+// that's supabase-js reporting the request never got a response at all
+// (wifi/VPN/DNS blip), not a database error. Same idea as loadAll()'s
+// retry: an update/delete is safe to send again (it lands on the same rows
+// with the same values), so retry those a couple of times before giving
+// up. Inserts are NOT retried - if the first one actually reached the
+// database before the connection dropped, a retry would duplicate the row.
+const WRITE_RETRY_DELAYS_MS=[800,2000];
+const isNetworkError = e => !!e && /failed to fetch|networkerror|load failed|network request failed/i.test(e.message||"");
+async function runWithRetry(action){
+  // A Supabase query builder re-sends its request each time it's awaited.
+  let res = await action;
+  const retryable = action && ["PATCH","DELETE"].includes(action.method);
+  for(const d of WRITE_RETRY_DELAYS_MS){
+    if(!retryable || !isNetworkError(res.error)) break;
+    setSync("","Retrying…"); await sleep(d);
+    res = await action;
+  }
+  return res;
+}
 async function write(action, errMsg){
   setSync("","Saving…");
-  const {error} = await action;
-  if(error){ console.error(error); setSync("bad","Save failed"); alert(errMsg+"\n\n"+error.message); return false; }
+  const {error} = await runWithRetry(action);
+  if(error){
+    console.error(error); setSync("bad","Save failed");
+    if(isNetworkError(error)){
+      // We can't tell whether the database got it before the connection
+      // dropped, so refresh and show what's really saved rather than
+      // leaving the screen guessing.
+      alert(errMsg+"\n\nThe app couldn't reach the database (the connection dropped). Check the wifi / VPN and try again - the screen has been refreshed to show what's actually saved.");
+      await loadAll();
+      return false;
+    }
+    alert(errMsg+"\n\n"+error.message); return false;
+  }
   await loadAll(); return true;
 }
 async function setReadyDate(id){
@@ -2860,7 +2891,7 @@ async function confirmRemove(){
       // still doesn't reflect it (no matching movement). placementAt()
       // guaranteed these were active (removed_date null) before this
       // action, so reverting is just clearing the two fields back.
-      await db.from("mn_placements").update({removed_date:null,removed_note:null}).in("id",ids);
+      await runWithRetry(db.from("mn_placements").update({removed_date:null,removed_note:null}).in("id",ids));
       await loadAll();
       console.error(movErr);
       setSync("bad","Save failed");
